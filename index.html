@@ -22,13 +22,26 @@ canvas{display:block;width:100%;height:100%;touch-action:none;-webkit-user-selec
 #lb li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #lb li.me{background:#3a3520;border-radius:6px}
 #lb p{margin:8px 0;text-align:center;color:#aab;font-size:14px}
+#auth input{width:100%;box-sizing:border-box;margin-bottom:8px}
+#auth[hidden],#me[hidden]{display:none}
+#lb .row button{flex:1}
+#lb #amsg{color:#ff9a8a;min-height:1em}
+#me{text-align:center;margin-bottom:8px;font-size:14px;line-height:1.5}
+#me #mename{font-weight:700;font-size:16px;color:#ffd66b}
+#me button{margin-top:8px;background:#3a3d46;color:#fff}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div id="lb" hidden><div class="box">
 <h2>🏆 Топ игроков</h2>
-<div class="row"><input id="nick" maxlength="12" placeholder="Твой ник"><button id="nsave">OK</button></div>
+<div id="auth">
+<input id="nick" maxlength="12" placeholder="Ник" autocomplete="off">
+<input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="ПИН-код (4–6 цифр)" autocomplete="off">
+<div class="row"><button id="blogin">Войти</button><button id="breg">Регистрация</button></div>
+</div>
+<div id="me" hidden><div id="mename"></div><div id="mestats"></div><button id="bout">Выйти</button></div>
+<p id="amsg"></p>
 <ol id="list"></ol><p id="lbmsg"></p>
 <button id="lbclose">Закрыть</button>
 </div></div>
@@ -49,25 +62,69 @@ let best=0;
 try{best=parseInt(localStorage.getItem('shovel_best')||'0',10)||0}catch(e){}
 function saveBest(){try{localStorage.setItem('shovel_best',String(best))}catch(e){}schedulePush()}
 
-// ---- leaderboard (Firebase Firestore REST)
-const FB={apiKey:'ВСТАВЬ_API_KEY',projectId:'ВСТАВЬ_PROJECT_ID'};
+// ---- accounts + leaderboard (Firebase Auth + Firestore REST)
+const FB={apiKey:'AIzaSyCxcbHLZQixChds77da9YgNF7_6rWgbfxA',projectId:'rfshovel-base'};
 const fbOn=()=>FB.apiKey.indexOf('ВСТАВЬ')<0&&FB.projectId.indexOf('ВСТАВЬ')<0;
 const FS=()=>'https://firestore.googleapis.com/v1/projects/'+FB.projectId+'/databases/(default)/documents';
-let nick='',paused=false,pushT;
-try{nick=localStorage.getItem('shovel_nick')||''}catch(e){}
 const $=id=>document.getElementById(id);
-function nickId(){return encodeURIComponent(nick.toLowerCase())}
-function schedulePush(){clearTimeout(pushT);pushT=setTimeout(pushScore,2500)}
-async function pushScore(){
-  if(!fbOn()||!nick||best<=0)return;
-  try{
-    const url=FS()+'/scores/'+nickId()+'?key='+FB.apiKey;
-    let cur=0;const r=await fetch(url);
-    if(r.ok){const d=await r.json();cur=parseInt((d.fields&&d.fields.score&&d.fields.score.integerValue)||'0',10)}
-    if(best>cur)await fetch(url+'&updateMask.fieldPaths=score&updateMask.fieldPaths=name',{method:'PATCH',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({fields:{score:{integerValue:String(best)},name:{stringValue:nick}}})});
-  }catch(e){}
+let paused=false,pushT=0,pushing=false,profileOk=false,counted=false,acct=null;
+let acc={score:0,hits:0,misses:0,games:0},base={hits:0,misses:0};
+const mail=n=>Array.from(new TextEncoder().encode(n.toLowerCase())).map(b=>b.toString(16).padStart(2,'0')).join('')+'@shovel-game.app';
+const pass=p=>'shovel-'+p;
+function saveSession(){
+  try{if(acct)localStorage.setItem('shovel_acct',JSON.stringify({uid:acct.uid,nick:acct.nick,refreshToken:acct.refreshToken}));
+  else localStorage.removeItem('shovel_acct')}catch(e){}
 }
+async function authCall(kind,nick,pin){
+  const r=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:'+kind+'?key='+FB.apiKey,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({email:mail(nick),password:pass(pin),returnSecureToken:true})});
+  const d=await r.json();
+  if(!r.ok)throw new Error((d.error&&d.error.message)||'ERR');
+  return d;
+}
+async function freshToken(){
+  if(!acct)throw new Error('noacct');
+  if(acct.idToken&&Date.now()<acct.exp)return acct.idToken;
+  const r=await fetch('https://securetoken.googleapis.com/v1/token?key='+FB.apiKey,{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(acct.refreshToken)});
+  const d=await r.json();if(!r.ok)throw new Error('refresh');
+  acct.idToken=d.id_token;acct.refreshToken=d.refresh_token;
+  acct.exp=Date.now()+(parseInt(d.expires_in||'3600',10)-60)*1000;saveSession();
+  return acct.idToken;
+}
+async function loadProfile(){
+  const t=await freshToken();
+  const r=await fetch(FS()+'/scores/'+acct.uid+'?key='+FB.apiKey,{headers:{Authorization:'Bearer '+t}});
+  if(r.status===404)acc={score:0,hits:0,misses:0,games:0};
+  else if(r.ok){
+    const f=(await r.json()).fields||{},g=k=>parseInt((f[k]&&f[k].integerValue)||'0',10);
+    acc={score:g('score'),hits:g('hits'),misses:g('misses'),games:g('games')};
+    if(f.name&&f.name.stringValue)acct.nick=f.name.stringValue;
+  }else throw new Error('profile');
+  base={hits:S.hits,misses:S.misses};counted=false;profileOk=true;
+  if(acc.score>best){best=acc.score;try{localStorage.setItem('shovel_best',String(best))}catch(e){}}
+  schedulePush();
+}
+function schedulePush(){if(!pushT&&acct)pushT=setTimeout(()=>{pushT=0;pushScore()},8000)}
+async function pushScore(ka){
+  if(!fbOn()||!acct||pushing)return;
+  pushing=true;
+  try{
+    if(!profileOk)await loadProfile();
+    const t=await freshToken();
+    const dh=S.hits-base.hits,dm=S.misses-base.misses,sc=Math.max(best,acc.score),gm=acc.games+(counted?0:1);
+    const I=v=>({integerValue:String(v)});
+    const url=FS()+'/scores/'+acct.uid+'?key='+FB.apiKey+['name','score','hits','misses','games'].map(k=>'&updateMask.fieldPaths='+k).join('');
+    const r=await fetch(url,{method:'PATCH',keepalive:!!ka,headers:{'Content-Type':'application/json',Authorization:'Bearer '+t},
+      body:JSON.stringify({fields:{name:{stringValue:acct.nick},score:I(sc),hits:I(acc.hits+dh),misses:I(acc.misses+dm),games:I(gm)}})});
+    if(r.ok){acc={score:sc,hits:acc.hits+dh,misses:acc.misses+dm,games:gm};base={hits:S.hits,misses:S.misses};counted=true}
+  }catch(e){}
+  pushing=false;
+}
+addEventListener('visibilitychange',()=>{if(document.hidden)pushScore(true)});
+addEventListener('pagehide',()=>pushScore(true));
+
 async function loadTop(){
   const list=$('list'),msg=$('lbmsg');list.textContent='';
   if(!fbOn()){msg.textContent='Таблица ещё не настроена';return}
@@ -81,23 +138,58 @@ async function loadTop(){
     a.forEach((x,i)=>{
       const f=x.document.fields,li=document.createElement('li');
       const b=document.createElement('b');b.textContent=i+1;
-      const n=document.createElement('span');n.textContent=f.name.stringValue;
+      const n=document.createElement('span');n.textContent=(f.name&&f.name.stringValue)||'?';
       const s=document.createElement('i');s.textContent=f.score.integerValue;s.style.fontStyle='normal';
-      li.append(b,n,s);if(nick&&f.name.stringValue.toLowerCase()===nick.toLowerCase())li.className='me';
+      li.append(b,n,s);
+      if(acct&&x.document.name.split('/').pop()===acct.uid)li.className='me';
       list.appendChild(li);
     });
   }catch(e){msg.textContent='Не удалось загрузить таблицу'}
 }
-function openLb(){paused=true;$('nick').value=nick;$('lb').hidden=false;loadTop()}
+function renderAuth(){
+  $('auth').hidden=!!acct;$('me').hidden=!acct;
+  if(!acct)return;
+  const h=acc.hits+S.hits-base.hits,m=acc.misses+S.misses-base.misses;
+  $('mename').textContent='Игрок: '+acct.nick;
+  $('mestats').textContent='Игр: '+(acc.games+(counted?0:1))+' · Попаданий: '+h+' · Промахов: '+m+
+    ' · Точность: '+(h+m?Math.round(h/(h+m)*100):0)+'% · Рекорд: '+Math.max(best,acc.score);
+}
+function openLb(){paused=true;$('amsg').textContent='';renderAuth();$('lb').hidden=false;loadTop();
+  try{localStorage.setItem('shovel_seen','1')}catch(e){}}
 function closeLb(){paused=false;$('lb').hidden=true;last=performance.now()}
 $('lbclose').onclick=closeLb;
-$('nsave').onclick=async()=>{
-  const v=$('nick').value.replace(/[\/\s]+/g,' ').trim().slice(0,12);
-  if(!v)return;nick=v;
-  try{localStorage.setItem('shovel_nick',nick)}catch(e){}
-  await pushScore();loadTop();
-};
-if(!nick&&fbOn())setTimeout(openLb,300);
+function errText(m){
+  if(m.includes('EMAIL_EXISTS'))return 'Этот ник уже занят';
+  if(m.includes('INVALID_LOGIN')||m.includes('EMAIL_NOT_FOUND')||m.includes('INVALID_PASSWORD'))return 'Неверный ник или ПИН';
+  if(m.includes('TOO_MANY'))return 'Слишком много попыток, подожди немного';
+  if(m.includes('OPERATION_NOT_ALLOWED'))return 'В Firebase не включён вход по email и паролю';
+  return 'Ошибка связи, попробуй ещё раз';
+}
+async function doAuth(reg){
+  const nick=$('nick').value.trim().replace(/\s+/g,' '),pin=$('pin').value.trim(),msg=$('amsg');
+  if(!fbOn()){msg.textContent='Таблица ещё не настроена';return}
+  if(!/^[\p{L}\p{N}_ .-]{2,12}$/u.test(nick)){msg.textContent='Ник: 2–12 символов (буквы, цифры, _ . -)';return}
+  if(!/^\d{4,6}$/.test(pin)){msg.textContent='ПИН: 4–6 цифр';return}
+  msg.textContent='Подожди...';
+  try{
+    const d=await authCall(reg?'signUp':'signInWithPassword',nick,pin);
+    acct={uid:d.localId,nick,idToken:d.idToken,refreshToken:d.refreshToken,exp:Date.now()+(parseInt(d.expiresIn||'3600',10)-60)*1000};
+    profileOk=false;await loadProfile();saveSession();
+    $('pin').value='';msg.textContent='';renderAuth();
+    await pushScore();loadTop();renderAuth();
+  }catch(e){acct=null;profileOk=false;msg.textContent=errText(String(e.message||e));renderAuth()}
+}
+$('blogin').onclick=()=>doAuth(false);
+$('breg').onclick=()=>doAuth(true);
+$('bout').onclick=async()=>{await pushScore();acct=null;profileOk=false;saveSession();renderAuth();loadTop()};
+(async()=>{
+  let s=null,seen=false;
+  try{s=JSON.parse(localStorage.getItem('shovel_acct')||'null');seen=!!localStorage.getItem('shovel_seen')}catch(e){}
+  if(s&&fbOn()){
+    acct={uid:s.uid,nick:s.nick,idToken:'',refreshToken:s.refreshToken,exp:0};
+    try{await loadProfile()}catch(e){}
+  }else if(fbOn()&&!seen)setTimeout(openLb,300);
+})();
 
 const S={hits:0,misses:0,combo:0};
 const sh={x:W/2,y:46,rest:46,state:'idle',t:0};
@@ -145,7 +237,7 @@ function launchDrone(tx){
 function explode(x){
   ex.on=true;ex.x=x;ex.t=0;shake=10;
   if(Math.abs(en.x-x)<80){
-    S.hits++;S.combo+=3;if(S.combo>best){best=S.combo;saveBest()}
+    S.hits++;S.combo+=3;schedulePush();if(S.combo>best){best=S.combo;saveBest()}
     shield=4;en.squash=0.5;en.mode='stun';en.t=0;
     fx.push({x:en.x,y:GY-70,vy:-40,l:1,txt:'+3'});
     for(let i=0;i<10;i++)fx.push({x:en.x,y:GY-20,vx:rnd(-140,140),vy:rnd(-220,-60),l:0.7,s:true});
@@ -161,7 +253,7 @@ function strike(){
 }
 
 function hitEnemy(){
-  S.hits++;S.combo++;
+  S.hits++;S.combo++;schedulePush();
   if(!dr.active&&!dr.armed)dr.meter=Math.min(DN,dr.meter+1);
   if(S.combo>best){best=S.combo;saveBest()}
   en.squash=0.5;en.mode='stun';en.t=0;
@@ -170,7 +262,7 @@ function hitEnemy(){
   fx.push({x:en.x,y:GY-60,vy:-40,l:0.8,txt:S.combo>1?'x'+S.combo:'+1'});
 }
 function miss(){
-  S.misses++;if(shield<=0)S.combo=0;
+  S.misses++;if(shield<=0)S.combo=0;schedulePush();
   fx.push({x:sh.x,y:GY-30,vy:-30,l:0.6,txt:'мимо',gray:true});
 }
 
